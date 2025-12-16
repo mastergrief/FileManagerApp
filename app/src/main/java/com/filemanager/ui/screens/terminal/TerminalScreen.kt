@@ -19,10 +19,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.filemanager.terminal.ShellType
 import com.filemanager.terminal.TerminalSessionWrapper
 import com.filemanager.viewmodel.TerminalViewModel
 import kotlinx.coroutines.launch
@@ -34,6 +36,7 @@ fun TerminalScreen(
     viewModel: TerminalViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    var showNewTerminalMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialDirectory) {
         if (initialDirectory != null) {
@@ -46,8 +49,50 @@ fun TerminalScreen(
             TopAppBar(
                 title = { Text("Terminal") },
                 actions = {
-                    IconButton(onClick = { viewModel.addTab() }) {
-                        Icon(Icons.Default.Add, "New terminal")
+                    Box {
+                        IconButton(onClick = { showNewTerminalMenu = true }) {
+                            Icon(Icons.Default.Add, "New terminal")
+                        }
+                        DropdownMenu(
+                            expanded = showNewTerminalMenu,
+                            onDismissRequest = { showNewTerminalMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("New Terminal") },
+                                onClick = {
+                                    viewModel.addTab()
+                                    showNewTerminalMenu = false
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Terminal, null)
+                                }
+                            )
+                            if (uiState.isRootAvailable) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text("New Root Terminal")
+                                            Text(
+                                                "Superuser shell",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        viewModel.addRootTab()
+                                        showNewTerminalMenu = false
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Security,
+                                            null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             )
@@ -64,12 +109,25 @@ fun TerminalScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 uiState.tabs.forEach { tab ->
+                    val isRoot = tab.shellType == ShellType.ROOT
                     Tab(
                         selected = tab.id == uiState.selectedTabId,
                         onClick = { viewModel.selectTab(tab) },
                         text = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(tab.title)
+                                if (isRoot) {
+                                    Icon(
+                                        Icons.Default.Security,
+                                        null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                }
+                                Text(
+                                    tab.title,
+                                    color = if (isRoot) MaterialTheme.colorScheme.error else Color.Unspecified
+                                )
                                 if (uiState.tabs.size > 1) {
                                     Spacer(modifier = Modifier.width(4.dp))
                                     IconButton(
@@ -94,6 +152,7 @@ fun TerminalScreen(
                 TerminalContent(
                     tabId = currentTab.id,
                     workingDirectory = currentTab.workingDirectory,
+                    shellType = currentTab.shellType,
                     onTitleChanged = { viewModel.updateTabTitle(currentTab.id, it) },
                     modifier = Modifier
                         .fillMaxSize()
@@ -108,6 +167,7 @@ fun TerminalScreen(
 fun TerminalContent(
     tabId: String,
     workingDirectory: String,
+    shellType: ShellType = ShellType.STANDARD,
     onTitleChanged: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -118,8 +178,14 @@ fun TerminalContent(
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
 
+    val isRoot = shellType == ShellType.ROOT
+
     DisposableEffect(tabId) {
-        val session = TerminalSessionWrapper(context = context, workingDirectory = workingDirectory)
+        val session = TerminalSessionWrapper(
+            context = context,
+            workingDirectory = workingDirectory,
+            shellType = shellType
+        )
         session.start()
         terminalSession = session
 
@@ -129,6 +195,7 @@ fun TerminalContent(
     }
 
     val output by terminalSession?.output?.collectAsState() ?: remember { mutableStateOf("") }
+    val isRootShell by terminalSession?.isRootShell?.collectAsState() ?: remember { mutableStateOf(false) }
 
     // Auto-scroll to bottom when output changes
     LaunchedEffect(output) {
@@ -140,6 +207,33 @@ fun TerminalContent(
     }
 
     Column(modifier = modifier) {
+        // Root shell warning banner
+        if (isRootShell) {
+            Surface(
+                color = Color(0xFF442222),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Default.Warning,
+                        null,
+                        tint = Color(0xFFFF6B6B),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "ROOT SHELL - Commands run with superuser privileges",
+                        color = Color(0xFFFF6B6B),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
         // Output area
         Box(
             modifier = Modifier
@@ -155,7 +249,7 @@ fun TerminalContent(
                 item {
                     Text(
                         text = output,
-                        color = Color(0xFF00FF00),
+                        color = if (isRootShell) Color(0xFFFF6B6B) else Color(0xFF00FF00),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
                         lineHeight = 16.sp
@@ -188,21 +282,32 @@ fun TerminalContent(
                 onClick = { terminalSession?.sendCommand("pwd") },
                 label = { Text("pwd", fontSize = 12.sp) }
             )
+            if (isRootShell) {
+                AssistChip(
+                    onClick = { terminalSession?.sendCommand("whoami") },
+                    label = { Text("whoami", fontSize = 12.sp) },
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = Color(0xFF442222),
+                        labelColor = Color(0xFFFF6B6B)
+                    )
+                )
+            }
         }
 
         // Command input
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF2D2D2D))
+                .background(if (isRootShell) Color(0xFF2D1F1F) else Color(0xFF2D2D2D))
                 .padding(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "$ ",
-                color = Color(0xFF00FF00),
+                text = if (isRootShell) "# " else "$ ",
+                color = if (isRootShell) Color(0xFFFF6B6B) else Color(0xFF00FF00),
                 fontFamily = FontFamily.Monospace,
-                fontSize = 14.sp
+                fontSize = 14.sp,
+                fontWeight = if (isRootShell) FontWeight.Bold else FontWeight.Normal
             )
             BasicTextField(
                 value = commandInput,
@@ -216,7 +321,7 @@ fun TerminalContent(
                     fontSize = 14.sp
                 ),
                 singleLine = true,
-                cursorBrush = SolidColor(Color.White),
+                cursorBrush = SolidColor(if (isRootShell) Color(0xFFFF6B6B) else Color.White),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(
                     onSend = {
@@ -238,7 +343,7 @@ fun TerminalContent(
                 Icon(
                     Icons.Default.Send,
                     contentDescription = "Send",
-                    tint = Color(0xFF00FF00)
+                    tint = if (isRootShell) Color(0xFFFF6B6B) else Color(0xFF00FF00)
                 )
             }
         }

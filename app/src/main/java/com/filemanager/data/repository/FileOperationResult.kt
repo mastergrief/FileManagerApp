@@ -73,6 +73,13 @@ sealed class FileError {
     object DirectoryNotEmpty : FileError()
     object InvalidPath : FileError()
     object OperationCancelled : FileError()
+
+    // Root-specific errors
+    object RootNotAvailable : FileError()
+    object RootAccessDenied : FileError()
+    object SELinuxDenied : FileError()
+    object RootRequired : FileError()
+
     data class IOError(val message: String) : FileError()
     data class Unknown(val message: String) : FileError()
 
@@ -90,8 +97,20 @@ sealed class FileError {
         DirectoryNotEmpty -> "Directory is not empty."
         InvalidPath -> "Invalid file path."
         OperationCancelled -> "Operation was cancelled."
+        RootNotAvailable -> "Root access is not available on this device."
+        RootAccessDenied -> "Root access was denied. Please grant superuser permission."
+        SELinuxDenied -> "Operation blocked by SELinux security policy."
+        RootRequired -> "This operation requires root access."
         is IOError -> "I/O error: $message"
         is Unknown -> message
+    }
+
+    /**
+     * Returns true if this error is related to root access issues.
+     */
+    fun isRootRelated(): Boolean = when (this) {
+        RootNotAvailable, RootAccessDenied, SELinuxDenied, RootRequired -> true
+        else -> false
     }
 }
 

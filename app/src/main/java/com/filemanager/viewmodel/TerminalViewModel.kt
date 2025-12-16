@@ -1,10 +1,9 @@
 package com.filemanager.viewmodel
 
-import android.app.Application
 import android.os.Environment
-import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import com.filemanager.terminal.ShellEnvironment
+import com.filemanager.terminal.ShellType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,11 +15,13 @@ import java.util.UUID
  * @property id Unique identifier for the tab
  * @property title Display title for the tab
  * @property workingDirectory Initial working directory for the terminal
+ * @property shellType Type of shell (STANDARD or ROOT)
  */
 data class TerminalTab(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "Terminal",
-    val workingDirectory: String = Environment.getExternalStorageDirectory().absolutePath
+    val workingDirectory: String = Environment.getExternalStorageDirectory().absolutePath,
+    val shellType: ShellType = ShellType.STANDARD
 )
 
 /**
@@ -28,15 +29,18 @@ data class TerminalTab(
  *
  * @property tabs List of open terminal tabs
  * @property selectedTabId ID of the currently selected tab
+ * @property isRootAvailable Whether root shell is available on this device
  */
 data class TerminalUiState(
     val tabs: List<TerminalTab> = emptyList(),
-    val selectedTabId: String = ""
+    val selectedTabId: String = "",
+    val isRootAvailable: Boolean = false
 )
 
 /**
  * ViewModel for the Terminal screen.
  * Manages terminal tabs and their state.
+ * Supports both standard and root shell sessions.
  *
  * Note: This is a simple ViewModel that doesn't require Application context.
  * Terminal sessions are created in the UI layer with proper context.
@@ -55,14 +59,23 @@ class TerminalViewModel : ViewModel() {
 
     init {
         _selectedTabId.value = _tabs.value.first().id
+        checkRootAvailability()
         syncUiState()
+    }
+
+    /**
+     * Checks if root shell is available.
+     */
+    private fun checkRootAvailability() {
+        val isAvailable = ShellEnvironment.isRootAvailable()
+        _uiState.value = _uiState.value.copy(isRootAvailable = isAvailable)
     }
 
     /**
      * Syncs the legacy uiState with current tabs state.
      */
     private fun syncUiState() {
-        _uiState.value = TerminalUiState(
+        _uiState.value = _uiState.value.copy(
             tabs = _tabs.value,
             selectedTabId = _selectedTabId.value
         )
@@ -72,12 +85,33 @@ class TerminalViewModel : ViewModel() {
      * Adds a new terminal tab.
      *
      * @param workingDirectory Initial working directory (defaults to external storage)
+     * @param shellType Type of shell to use (STANDARD or ROOT)
      */
-    fun addTab(workingDirectory: String = Environment.getExternalStorageDirectory().absolutePath) {
-        val newTab = TerminalTab(workingDirectory = workingDirectory)
+    fun addTab(
+        workingDirectory: String = Environment.getExternalStorageDirectory().absolutePath,
+        shellType: ShellType = ShellType.STANDARD
+    ) {
+        val title = if (shellType == ShellType.ROOT) "Root Terminal" else "Terminal"
+        val newTab = TerminalTab(
+            workingDirectory = workingDirectory,
+            shellType = shellType,
+            title = title
+        )
         _tabs.value = _tabs.value + newTab
         _selectedTabId.value = newTab.id
         syncUiState()
+    }
+
+    /**
+     * Adds a new root terminal tab.
+     *
+     * @param workingDirectory Initial working directory (defaults to filesystem root)
+     */
+    fun addRootTab(workingDirectory: String = "/") {
+        if (!_uiState.value.isRootAvailable) {
+            return
+        }
+        addTab(workingDirectory = workingDirectory, shellType = ShellType.ROOT)
     }
 
     /**
@@ -150,5 +184,14 @@ class TerminalViewModel : ViewModel() {
      */
     fun getCurrentTab(): TerminalTab? {
         return _tabs.value.find { it.id == _selectedTabId.value }
+    }
+
+    /**
+     * Checks if root shell is available.
+     *
+     * @return true if root shell can be started
+     */
+    fun isRootAvailable(): Boolean {
+        return _uiState.value.isRootAvailable
     }
 }

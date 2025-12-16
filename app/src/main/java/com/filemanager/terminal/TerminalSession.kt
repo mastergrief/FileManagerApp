@@ -9,23 +9,34 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.*
 
 /**
+ * Enum representing the type of shell session.
+ */
+enum class ShellType {
+    STANDARD,   // Normal shell (Termux or system)
+    ROOT        // Root shell (su)
+}
+
+/**
  * Wrapper class for managing a terminal session.
  * Handles shell process creation, command execution, and output management.
+ * Supports both standard and root shell sessions.
  *
  * Features:
- * - Automatic shell detection (Termux or system shell)
+ * - Automatic shell detection (Termux, system shell, or root shell)
  * - Output buffering with configurable limits to prevent memory issues
  * - Asynchronous command execution
  * - Support for control characters (Ctrl+C)
  *
  * @param context Application context for shell environment detection
  * @param workingDirectory Initial working directory for the shell
+ * @param shellType Type of shell to start (STANDARD or ROOT)
  * @param maxOutputLines Maximum number of output lines to keep (default 5000)
  * @param trimToLines Number of lines to keep after trimming (default 4000)
  */
 class TerminalSessionWrapper(
     private val context: Context? = null,
     private val workingDirectory: String? = null,
+    private val shellType: ShellType = ShellType.STANDARD,
     private val maxOutputLines: Int = 5000,
     private val trimToLines: Int = 4000
 ) {
@@ -44,6 +55,9 @@ class TerminalSessionWrapper(
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+    private val _isRootShell = MutableStateFlow(shellType == ShellType.ROOT)
+    val isRootShell: StateFlow<Boolean> = _isRootShell.asStateFlow()
+
     private val _currentDir = MutableStateFlow(workingDirectory ?: getDefaultWorkingDir())
     val currentDir: StateFlow<String> = _currentDir.asStateFlow()
 
@@ -52,29 +66,67 @@ class TerminalSessionWrapper(
 
     // Shell environment detection
     private val shellEnv: ShellEnvironment by lazy {
-        context?.let { ShellEnvironment.detect(it) }
-            ?: ShellEnvironment.SystemShell(home = "/data/local/tmp")
+        if (shellType == ShellType.ROOT) {
+            ShellEnvironment.detectRootShell(context)
+                ?: context?.let { ShellEnvironment.detect(it) }
+                ?: ShellEnvironment.SystemShell(home = "/data/local/tmp")
+        } else {
+            context?.let { ShellEnvironment.detect(it) }
+                ?: ShellEnvironment.SystemShell(home = "/data/local/tmp")
+        }
     }
 
     /**
      * Starts the terminal session.
      * Detects available shell and configures environment variables.
+     * For root shell, starts with su command.
      */
     fun start() {
         try {
-            val shell = shellEnv.shell
+            val isRoot = shellType == ShellType.ROOT
+            val shell: String
+            val displayShell: String
+
+            if (isRoot) {
+                // For root shell, we need to find su
+                val suPath = ShellEnvironment.getSuPath()
+                if (suPath == null) {
+                    Logger.e("TerminalSession", "Root shell requested but su not found")
+                    synchronized(bufferLock) {
+                        outputBuffer.clear()
+                        outputBuffer.append("Error: Root shell not available. su binary not found.\n")
+                        _output.value = outputBuffer.toString()
+                    }
+                    _isRunning.value = false
+                    return
+                }
+                shell = suPath
+                displayShell = "su (root)"
+            } else {
+                shell = shellEnv.shell
+                displayShell = when (shellEnv) {
+                    is ShellEnvironment.Termux -> "Termux"
+                    is ShellEnvironment.RootShell -> "Root Shell"
+                    is ShellEnvironment.SystemShell -> "System Shell"
+                }
+            }
+
             val actualWorkingDir = workingDirectory ?: getDefaultWorkingDir()
 
-            Logger.d("TerminalSession", "Starting shell: $shell in $actualWorkingDir")
+            Logger.d("TerminalSession", "Starting $displayShell in $actualWorkingDir")
 
             val processBuilder = ProcessBuilder(shell)
             processBuilder.directory(File(actualWorkingDir))
             processBuilder.environment().apply {
                 put("TERM", "xterm-256color")
-                put("HOME", shellEnv.home)
-                put("PATH", shellEnv.path)
+                put("HOME", if (isRoot) "/root" else shellEnv.home)
+                put("PATH", if (isRoot) {
+                    "/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin:/vendor/xbin"
+                } else {
+                    shellEnv.path
+                })
                 put("LANG", "en_US.UTF-8")
-                put("PS1", "$ ")
+                put("PS1", if (isRoot) "# " else "$ ")
             }
             processBuilder.redirectErrorStream(true)
 
@@ -83,15 +135,23 @@ class TerminalSessionWrapper(
             inputReader = BufferedReader(InputStreamReader(process?.inputStream))
 
             _isRunning.value = true
+            _isRootShell.value = isRoot
 
+            val prompt = if (isRoot) "#" else "$"
             synchronized(bufferLock) {
                 outputBuffer.clear()
-                outputBuffer.append("Terminal started. Shell: $shell\n$ ")
-                lineCount = 2
+                if (isRoot) {
+                    outputBuffer.append("Root terminal started. Shell: $shell\n")
+                    outputBuffer.append("WARNING: You have superuser privileges. Be careful!\n")
+                } else {
+                    outputBuffer.append("Terminal started. Shell: $shell\n")
+                }
+                outputBuffer.append("$prompt ")
+                lineCount = if (isRoot) 3 else 2
                 _output.value = outputBuffer.toString()
             }
 
-            Logger.i("TerminalSession", "Terminal started successfully")
+            Logger.i("TerminalSession", "Terminal started successfully (root: $isRoot)")
 
             // Start output reading coroutine
             outputJob = scope.launch {
@@ -166,8 +226,12 @@ class TerminalSessionWrapper(
     }
 
     private fun getDefaultWorkingDir(): String {
-        return context?.let { ShellEnvironment.getDefaultWorkingDirectory(it) }
-            ?: shellEnv.home
+        return if (shellType == ShellType.ROOT) {
+            "/"
+        } else {
+            context?.let { ShellEnvironment.getDefaultWorkingDirectory(it) }
+                ?: shellEnv.home
+        }
     }
 
     /**
@@ -210,9 +274,10 @@ class TerminalSessionWrapper(
      * Clears the terminal output buffer.
      */
     fun clearOutput() {
+        val prompt = if (_isRootShell.value) "#" else "$"
         synchronized(bufferLock) {
             outputBuffer.clear()
-            outputBuffer.append("$ ")
+            outputBuffer.append("$prompt ")
             lineCount = 1
             _output.value = outputBuffer.toString()
         }
@@ -242,4 +307,9 @@ class TerminalSessionWrapper(
      * Returns the current shell environment information.
      */
     fun getShellEnvironment(): ShellEnvironment = shellEnv
+
+    /**
+     * Checks if this is a root shell session.
+     */
+    fun isRoot(): Boolean = _isRootShell.value
 }

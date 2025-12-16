@@ -5,13 +5,26 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.filemanager.data.model.FileItem
 import com.filemanager.data.model.Tab
+import com.filemanager.data.repository.FileError
 import com.filemanager.data.repository.FileOperationResult
 import com.filemanager.data.repository.FileRepository
 import com.filemanager.util.Logger
+import com.filemanager.util.RootUtils
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+/**
+ * Root mode status for the file browser.
+ */
+enum class RootModeStatus {
+    DISABLED,       // Root mode is turned off
+    CHECKING,       // Currently checking root availability
+    AVAILABLE,      // Root is available and can be enabled
+    ENABLED,        // Root mode is active
+    NOT_AVAILABLE   // Root access not available on device
+}
 
 /**
  * UI state for the Files screen.
@@ -28,6 +41,9 @@ import kotlinx.coroutines.launch
  * @property sortAscending Whether sort order is ascending
  * @property clipboard Data in clipboard for copy/paste
  * @property error Current error message, if any
+ * @property rootModeStatus Current root mode status
+ * @property showRootWarningDialog Whether to show first-time root mode warning
+ * @property isSystemPath Whether current path is a system directory
  */
 data class FilesUiState(
     val tabs: List<Tab> = listOf(Tab(path = Environment.getExternalStorageDirectory().absolutePath, title = "Home")),
@@ -41,7 +57,10 @@ data class FilesUiState(
     val sortBy: SortBy = SortBy.NAME,
     val sortAscending: Boolean = true,
     val clipboard: ClipboardData? = null,
-    val error: String? = null
+    val error: String? = null,
+    val rootModeStatus: RootModeStatus = RootModeStatus.DISABLED,
+    val showRootWarningDialog: Boolean = false,
+    val isSystemPath: Boolean = false
 )
 
 /**
@@ -63,6 +82,7 @@ data class ClipboardData(
 /**
  * ViewModel for the Files screen.
  * Manages file browsing, selection, and file operations.
+ * Supports root mode for accessing system directories.
  */
 class FilesViewModel : ViewModel() {
     private val repository = FileRepository()
@@ -70,13 +90,141 @@ class FilesViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(FilesUiState())
     val uiState: StateFlow<FilesUiState> = _uiState.asStateFlow()
 
+    // Track if user has been shown root warning before
+    private var rootWarningShown = false
+
     companion object {
         private const val TAG = "FilesViewModel"
+        private const val FILESYSTEM_ROOT = "/"
     }
 
     init {
         _uiState.value = _uiState.value.copy(selectedTabId = _uiState.value.tabs.first().id)
         loadFiles()
+        checkRootAvailability()
+    }
+
+    /**
+     * Checks if root access is available on the device.
+     */
+    private fun checkRootAvailability() {
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(rootModeStatus = RootModeStatus.CHECKING)
+            val isAvailable = RootUtils.isRootAvailable()
+            _uiState.value = _uiState.value.copy(
+                rootModeStatus = if (isAvailable) RootModeStatus.AVAILABLE else RootModeStatus.NOT_AVAILABLE
+            )
+            Logger.d(TAG, "Root availability: $isAvailable")
+        }
+    }
+
+    /**
+     * Enables or disables root mode.
+     * Shows warning dialog on first enable.
+     *
+     * @param enable Whether to enable root mode
+     * @param skipWarning Whether to skip the warning dialog
+     */
+    fun setRootMode(enable: Boolean, skipWarning: Boolean = false) {
+        viewModelScope.launch {
+            if (enable) {
+                // Check if root is actually available
+                val isAvailable = RootUtils.isRootAvailable()
+                if (!isAvailable) {
+                    _uiState.value = _uiState.value.copy(
+                        rootModeStatus = RootModeStatus.NOT_AVAILABLE,
+                        error = "Root access is not available on this device."
+                    )
+                    return@launch
+                }
+
+                // Show warning on first enable
+                if (!rootWarningShown && !skipWarning) {
+                    _uiState.value = _uiState.value.copy(showRootWarningDialog = true)
+                    return@launch
+                }
+
+                _uiState.value = _uiState.value.copy(rootModeStatus = RootModeStatus.ENABLED)
+                Logger.i(TAG, "Root mode enabled")
+
+                // Reload current directory with root access
+                loadFiles()
+            } else {
+                _uiState.value = _uiState.value.copy(
+                    rootModeStatus = if (RootUtils.isRootAvailable()) {
+                        RootModeStatus.AVAILABLE
+                    } else {
+                        RootModeStatus.NOT_AVAILABLE
+                    }
+                )
+                Logger.i(TAG, "Root mode disabled")
+
+                // If currently in a system path, navigate to external storage
+                if (repository.isSystemDirectory(_uiState.value.currentPath) ||
+                    repository.requiresRootAccess(_uiState.value.currentPath)) {
+                    navigateToHome()
+                } else {
+                    loadFiles()
+                }
+            }
+        }
+    }
+
+    /**
+     * Confirms root mode enable after warning dialog.
+     */
+    fun confirmRootMode() {
+        rootWarningShown = true
+        _uiState.value = _uiState.value.copy(showRootWarningDialog = false)
+        setRootMode(enable = true, skipWarning = true)
+    }
+
+    /**
+     * Dismisses root warning dialog without enabling root mode.
+     */
+    fun dismissRootWarning() {
+        _uiState.value = _uiState.value.copy(showRootWarningDialog = false)
+    }
+
+    /**
+     * Whether root mode is currently enabled.
+     */
+    val isRootModeEnabled: Boolean
+        get() = _uiState.value.rootModeStatus == RootModeStatus.ENABLED
+
+    /**
+     * Navigates to the filesystem root.
+     * Only available when root mode is enabled.
+     */
+    fun navigateToFilesystemRoot() {
+        if (!isRootModeEnabled) {
+            Logger.w(TAG, "Cannot navigate to root without root mode enabled")
+            _uiState.value = _uiState.value.copy(
+                error = "Enable root mode to browse the entire filesystem."
+            )
+            return
+        }
+        loadFiles(FILESYSTEM_ROOT)
+    }
+
+    /**
+     * Navigates to common system directories.
+     */
+    fun navigateToSystemDirectory(path: String) {
+        if (!isRootModeEnabled && repository.requiresRootAccess(path)) {
+            _uiState.value = _uiState.value.copy(
+                error = "Enable root mode to access $path"
+            )
+            return
+        }
+        loadFiles(path)
+    }
+
+    /**
+     * Navigates to home (external storage).
+     */
+    fun navigateToHome() {
+        loadFiles(Environment.getExternalStorageDirectory().absolutePath)
     }
 
     /**
@@ -89,7 +237,12 @@ class FilesViewModel : ViewModel() {
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true, error = null)
 
-            when (val result = repository.listFiles(path, _uiState.value.showHidden)) {
+            val useRoot = isRootModeEnabled
+            val isSystemPath = repository.isSystemDirectory(path) || path == FILESYSTEM_ROOT
+
+            _uiState.value = _uiState.value.copy(isSystemPath = isSystemPath)
+
+            when (val result = repository.listFiles(path, _uiState.value.showHidden, useRoot)) {
                 is FileOperationResult.Success -> {
                     val sortedFiles = sortFiles(result.data)
                     _uiState.value = _uiState.value.copy(
@@ -100,14 +253,21 @@ class FilesViewModel : ViewModel() {
                         isSelectionMode = false
                     )
                     updateCurrentTab(path)
-                    Logger.d(TAG, "Loaded ${sortedFiles.size} files from $path")
+                    Logger.d(TAG, "Loaded ${sortedFiles.size} files from $path (root: $useRoot)")
                 }
                 is FileOperationResult.Error -> {
+                    val errorMessage = when (result.error) {
+                        FileError.RootRequired -> "This directory requires root access. Enable root mode to browse."
+                        FileError.RootNotAvailable -> "Root access is not available. Cannot browse this directory."
+                        FileError.SELinuxDenied -> "Access blocked by SELinux security policy."
+                        else -> result.error.toUserMessage()
+                    }
+
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
-                        error = result.error.toUserMessage()
+                        error = errorMessage
                     )
-                    Logger.e(TAG, "Error loading files: ${result.error.toUserMessage()}")
+                    Logger.e(TAG, "Error loading files: $errorMessage")
                 }
             }
         }
@@ -133,9 +293,15 @@ class FilesViewModel : ViewModel() {
      * Updates the current tab's path and title.
      */
     private fun updateCurrentTab(path: String) {
+        val title = when {
+            path == FILESYSTEM_ROOT -> "/"
+            path == Environment.getExternalStorageDirectory().absolutePath -> "Home"
+            else -> path.substringAfterLast("/").ifEmpty { "Root" }
+        }
+
         val tabs = _uiState.value.tabs.map { tab ->
             if (tab.id == _uiState.value.selectedTabId) {
-                tab.copy(path = path, title = path.substringAfterLast("/").ifEmpty { "Root" })
+                tab.copy(path = path, title = title)
             } else tab
         }
         _uiState.value = _uiState.value.copy(tabs = tabs)
@@ -147,15 +313,25 @@ class FilesViewModel : ViewModel() {
      * @return true if navigation occurred, false if already at root
      */
     fun navigateUp(): Boolean {
-        val parent = _uiState.value.currentPath.substringBeforeLast("/")
+        val currentPath = _uiState.value.currentPath
+
+        // If at filesystem root, can't go up
+        if (currentPath == FILESYSTEM_ROOT) {
+            return false
+        }
+
+        val parent = currentPath.substringBeforeLast("/")
         return if (parent.isNotEmpty()) {
             loadFiles(parent)
             true
-        } else if (_uiState.value.currentPath != "/") {
-            loadFiles("/")
-            true
         } else {
-            false
+            // Going to filesystem root
+            if (isRootModeEnabled) {
+                loadFiles(FILESYSTEM_ROOT)
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -237,14 +413,16 @@ class FilesViewModel : ViewModel() {
      */
     fun paste() {
         val clipboard = _uiState.value.clipboard ?: return
+        val useRoot = isRootModeEnabled
+
         viewModelScope.launch {
             var hasErrors = false
 
             clipboard.files.forEach { file ->
                 val result = if (clipboard.isCut) {
-                    repository.moveFile(file.path, _uiState.value.currentPath)
+                    repository.moveFile(file.path, _uiState.value.currentPath, useRoot)
                 } else {
-                    repository.copyFile(file.path, _uiState.value.currentPath)
+                    repository.copyFile(file.path, _uiState.value.currentPath, useRoot = useRoot)
                 }
 
                 if (result is FileOperationResult.Error) {
@@ -265,11 +443,13 @@ class FilesViewModel : ViewModel() {
      * Deletes all selected files.
      */
     fun deleteSelected() {
+        val useRoot = isRootModeEnabled
+
         viewModelScope.launch {
             var hasErrors = false
 
             _uiState.value.selectedFiles.forEach { path ->
-                val result = repository.deleteFile(path)
+                val result = repository.deleteFile(path, useRoot)
                 if (result is FileOperationResult.Error) {
                     Logger.e(TAG, "Delete error: ${result.error.toUserMessage()}")
                     hasErrors = true
@@ -294,8 +474,10 @@ class FilesViewModel : ViewModel() {
      * @param name Name of the new folder
      */
     fun createFolder(name: String) {
+        val useRoot = isRootModeEnabled
+
         viewModelScope.launch {
-            when (val result = repository.createFolder(_uiState.value.currentPath, name)) {
+            when (val result = repository.createFolder(_uiState.value.currentPath, name, useRoot)) {
                 is FileOperationResult.Success -> {
                     Logger.i(TAG, "Created folder: $name")
                     loadFiles()
@@ -315,8 +497,10 @@ class FilesViewModel : ViewModel() {
      * @param name Name of the new file
      */
     fun createFile(name: String) {
+        val useRoot = isRootModeEnabled
+
         viewModelScope.launch {
-            when (val result = repository.createFile(_uiState.value.currentPath, name)) {
+            when (val result = repository.createFile(_uiState.value.currentPath, name, useRoot)) {
                 is FileOperationResult.Success -> {
                     Logger.i(TAG, "Created file: $name")
                     loadFiles()
@@ -337,8 +521,10 @@ class FilesViewModel : ViewModel() {
      * @param newName New name for the file
      */
     fun renameFile(oldPath: String, newName: String) {
+        val useRoot = isRootModeEnabled
+
         viewModelScope.launch {
-            when (val result = repository.renameFile(oldPath, newName)) {
+            when (val result = repository.renameFile(oldPath, newName, useRoot)) {
                 is FileOperationResult.Success -> {
                     Logger.i(TAG, "Renamed to: $newName")
                     loadFiles()
@@ -423,4 +609,30 @@ class FilesViewModel : ViewModel() {
     fun clearError() {
         _uiState.value = _uiState.value.copy(error = null)
     }
+
+    /**
+     * Gets common system directories for quick navigation.
+     */
+    fun getSystemDirectories(): List<SystemDirectory> {
+        return listOf(
+            SystemDirectory("/", "Filesystem Root", "Root of the filesystem"),
+            SystemDirectory("/system", "System", "Android system files"),
+            SystemDirectory("/data", "Data", "App data and user data"),
+            SystemDirectory("/proc", "Proc", "Process information"),
+            SystemDirectory("/sys", "Sys", "System information"),
+            SystemDirectory("/dev", "Dev", "Device files"),
+            SystemDirectory("/vendor", "Vendor", "Vendor-specific files"),
+            SystemDirectory("/sdcard", "SD Card", "External storage"),
+            SystemDirectory("/storage/emulated/0", "Internal Storage", "Internal storage")
+        )
+    }
 }
+
+/**
+ * Represents a system directory for quick navigation.
+ */
+data class SystemDirectory(
+    val path: String,
+    val name: String,
+    val description: String
+)
